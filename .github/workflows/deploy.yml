@@ -39,6 +39,7 @@ jobs:
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          preCommands: npx wrangler queues create submission-queue || true
           secrets: |
             BOT_TOKEN
             WEBHOOK_SECRET
@@ -57,3 +58,4 @@ jobs:
             -d "url=${WORKER_URL}/webhook" \
             -d "secret_token=${WEBHOOK_SECRET}" \
             -d 'allowed_updates=["message","callback_query","channel_post"]'
+            
