@@ -71,78 +71,103 @@ function validate(msg, f) {
 }
 
 // ───────────────────────── submission ─────────────────────────
+// Works for both: a user's private message, and a post in a user's linked channel.
 async function submit(env, msg) {
-  const from = msg.from;
-  const [ban, own] = await Promise.all([env.DB.get(`ban:${from.id}`), env.DB.get(`ch:${from.id}`)]);
-  if (ban) return send(env, msg.chat.id, `🚫 You are banned.\nReason: <i>${esc(ban)}</i>`);
+  const fromChannel = msg.chat.type === "channel";
+  let ownerId;
+  let source = "";
+
+  if (fromChannel) {
+    if (String(msg.chat.id) === String(env.CHANNEL_ID)) return;
+    ownerId = await env.DB.get(`chan:${msg.chat.id}`);
+    if (!ownerId) return; // channel not linked -> ignore
+    source =
+      `\n📢 <b>Channel:</b> ${esc(msg.chat.title || "")}` +
+      (msg.chat.username ? ` (@${esc(msg.chat.username)})` : "");
+  } else {
+    ownerId = String(msg.from.id);
+  }
+
+  // channel posts: skip silently; private chat: tell the user why
+  const reply = (text) => (fromChannel ? null : send(env, msg.chat.id, text));
+
+  const ban = await env.DB.get(`ban:${ownerId}`);
+  if (ban) return reply(`🚫 You are banned.\nReason: <i>${esc(ban)}</i>`);
 
   const f = msg.video ? { ...msg.video, kind: "video" } : { ...msg.document, kind: "document" };
   const err = validate(msg, f);
-  if (err) return send(env, msg.chat.id, `❌ ${esc(err)}`);
+  if (err) return reply(`❌ ${esc(err)}`);
 
   const rawName = f.file_name || msg.caption || "Video";
   const i = parseInfo(rawName);
-  let caption =
+  const who = fromChannel
+    ? `<a href="tg://user?id=${ownerId}">Owner</a> • <code>${ownerId}</code>`
+    : userLink(msg.from);
+
+  const caption =
     `🎬 <b>${i.type}${i.tag ? " " + i.tag : ""}</b>\n` +
     `📁 <code>${esc(rawName).slice(0, 200)}</code>\n` +
     `💾 ${fmtSize(f.file_size)}` +
     (i.quality ? ` • ${i.quality.toUpperCase()}` : "") +
     (i.src ? ` • ${esc(i.src.toUpperCase())}` : "") +
     (i.year ? ` • ${i.year}` : "") +
-    (f.duration ? ` • ${Math.round(f.duration / 60)} min` : "");
+    (f.duration ? ` • ${Math.round(f.duration / 60)} min` : "") +
+    source +
+    `\n\n👤 <b>Submitted by:</b> ${who}`;
 
-  const body = {
-    chat_id: own || env.CHANNEL_ID,
+  const res = await tg(env, "copyMessage", {
+    chat_id: env.CHANNEL_ID,
     from_chat_id: msg.chat.id,
     message_id: msg.message_id,
+    caption,
     parse_mode: "HTML",
-  };
-
-  if (!own) {
-    caption += `\n\n👤 <b>Submitted by:</b> ${userLink(from)}`;
-    body.reply_markup = {
+    reply_markup: {
       inline_keyboard: [[
-        { text: "🚫 Ban user", callback_data: `ban:${from.id}` },
+        { text: "🚫 Ban user", callback_data: `ban:${ownerId}` },
         { text: "🗑 Delete", callback_data: "del" },
       ]],
-    };
-  }
-  body.caption = caption;
-
-  const res = await tg(env, "copyMessage", body);
+    },
+  });
   if (res.ok) return; // success: stay silent
 
   console.log("copyMessage failed", JSON.stringify(res));
-  const hint = own
-    ? "Couldn't post to your channel. Make sure the bot is still an admin there."
-    : isAdmin(env, from.id)
-      ? `Post failed: ${esc(res.description)}`
-      : "Couldn't post your file right now. Try again later.";
-  return send(env, msg.chat.id, `⚠️ ${hint}`);
+  if (fromChannel) return;
+  return send(env, msg.chat.id,
+    `⚠️ ${isAdmin(env, msg.from.id) ? `Post failed: ${esc(res.description)}` : "Couldn't post your file right now. Try again later."}`);
 }
 
-// ───────────────────────── user channel ─────────────────────────
+// ───────────────────────── user channel link ─────────────────────────
 async function setChannel(env, msg, arg) {
   const chat = msg.chat.id;
-  if (!arg) return send(env, chat, "Usage: /setchannel @channelusername  or  /setchannel -100123…\nAdd this bot as an admin (with Post Messages) in your channel first.");
+  if (!arg)
+    return send(env, chat,
+      "Usage: /setchannel @channelusername  or  /setchannel -100123…\n" +
+      "First add this bot as an <b>admin</b> in your channel. Then any movie/series file you post there is sent to the main channel automatically.");
 
   const info = await tg(env, "getChat", { chat_id: arg });
   if (!info.ok) return send(env, chat, "❌ Channel not found. Add the bot as admin there first, then try again.");
+  if (info.result.type !== "channel") return send(env, chat, "❌ That's not a channel.");
 
-  const cid = info.result.id;
+  const cid = String(info.result.id);
   const botId = env.BOT_TOKEN.split(":")[0];
   const [me, you] = await Promise.all([
     tg(env, "getChatMember", { chat_id: cid, user_id: botId }),
     tg(env, "getChatMember", { chat_id: cid, user_id: msg.from.id }),
   ]);
-
-  if (!me.ok || me.result.status !== "administrator" || me.result.can_post_messages === false)
-    return send(env, chat, "❌ Make the bot an admin with <b>Post Messages</b> permission in that channel.");
+  if (!me.ok || me.result.status !== "administrator")
+    return send(env, chat, "❌ Add the bot as an <b>admin</b> in that channel first.");
   if (!you.ok || !["creator", "administrator"].includes(you.result.status))
     return send(env, chat, "❌ You must be an admin of that channel.");
 
-  await env.DB.put(`ch:${msg.from.id}`, String(cid));
-  return send(env, chat, `✅ Your files will now be posted to <b>${esc(info.result.title || arg)}</b>.`);
+  const uid = String(msg.from.id);
+  const owner = await env.DB.get(`chan:${cid}`);
+  if (owner && owner !== uid) return send(env, chat, "❌ This channel is already linked to another user.");
+
+  const old = await env.DB.get(`ch:${uid}`);
+  if (old && old !== cid) await env.DB.delete(`chan:${old}`);
+  await Promise.all([env.DB.put(`ch:${uid}`, cid), env.DB.put(`chan:${cid}`, uid)]);
+
+  return send(env, chat, `✅ Linked <b>${esc(info.result.title || arg)}</b>.\nFiles you post there will be sent to the main channel.`);
 }
 
 // ───────────────────────── bans ─────────────────────────
@@ -160,27 +185,29 @@ async function handleCommand(env, msg) {
   if (cmd === "/start" || cmd === "/help")
     return send(env, chat,
       "🎬 <b>Movie / Series Submission Bot</b>\n\n" +
-      "Send me a movie or series video file and I'll post it to the channel.\n\n" +
+      "Send me a movie or series video file here and I'll post it to the channel.\n\n" +
       "<b>Rules</b>\n" +
       `• Video files only (${[...VIDEO_EXT].join(", ")})\n` +
       "• No CAM / TS / SCR / sample / trailer files\n" +
       `• Min size ${fmtSize(MIN_SIZE)}\n` +
       "• Fake or spam files = ban\n\n" +
-      "<b>Your own channel</b>\n" +
-      "/setchannel @channel — post your files to your channel instead\n" +
-      "/mychannel — show your channel\n" +
-      "/removechannel — use the main channel again");
+      "<b>Or use your own channel</b>\n" +
+      "Add this bot as admin in your channel, then:\n" +
+      "/setchannel @channel — link it (files you post there are sent automatically)\n" +
+      "/mychannel — show linked channel\n" +
+      "/removechannel — unlink");
 
   if (cmd === "/setchannel") return setChannel(env, msg, args[0]);
 
   if (cmd === "/mychannel") {
     const id = await env.DB.get(`ch:${msg.from.id}`);
-    return send(env, chat, id ? `📢 Your channel: <code>${id}</code>` : "No channel set. Files go to the main channel.");
+    return send(env, chat, id ? `📢 Linked channel: <code>${id}</code>` : "No channel linked.");
   }
 
   if (cmd === "/removechannel") {
-    await env.DB.delete(`ch:${msg.from.id}`);
-    return send(env, chat, "✅ Removed. Files go to the main channel.");
+    const cid = await env.DB.get(`ch:${msg.from.id}`);
+    if (cid) await Promise.all([env.DB.delete(`ch:${msg.from.id}`), env.DB.delete(`chan:${cid}`)]);
+    return send(env, chat, "✅ Channel unlinked.");
   }
 
   if (!isAdmin(env, msg.from.id)) return;
@@ -253,6 +280,11 @@ async function handleCallback(env, cq) {
 async function handleUpdate(env, update) {
   try {
     if (update.callback_query) return await handleCallback(env, update.callback_query);
+    if (update.channel_post) {
+      const p = update.channel_post;
+      if (p.video || p.document) return await submit(env, p);
+      return;
+    }
     const msg = update.message;
     if (!msg || msg.chat.type !== "private" || !msg.from) return;
 
@@ -274,7 +306,7 @@ export default {
         await tg(env, "setWebhook", {
           url: `${url.origin}/webhook`,
           secret_token: env.WEBHOOK_SECRET,
-          allowed_updates: ["message", "callback_query"],
+          allowed_updates: ["message", "callback_query", "channel_post"],
           drop_pending_updates: true,
         })
       );
