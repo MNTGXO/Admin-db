@@ -1,3 +1,19 @@
+/**
+ * Movie/Series Submission Bot — Cloudflare Workers + KV (lean version)
+ *
+ * Env vars / secrets:
+ *   BOT_TOKEN       (secret)  Telegram bot token
+ *   WEBHOOK_SECRET  (secret)  any random string
+ *   ADMIN_IDS       (var)     comma separated, e.g. "1892771262"
+ *   CHANNEL_ID      (var)     default channel, e.g. "-1002097504396"
+ *   KV binding:     DB
+ *   Queue binding:  QUEUE (producer + consumer, see wrangler.toml)
+ *
+ * KV keys (only these):
+ *   ban:<userId>     = reason
+ *   ch:<userId>      = channel id the user linked
+ *   chan:<channelId> = owner user id (reverse lookup for channel posts)
+ */
 
 const VIDEO_EXT = new Set([
   "mkv", "mp4", "avi", "webm", "mov", "m4v", "mpg", "mpeg", "wmv", "flv", "3gp", "divx",
@@ -7,6 +23,7 @@ const JUNK_RE =
   /\b(cam|camrip|cam rip|hdcam|hqcam|hd cam|hq cam|ts|hdts|hd ts|telesync|tele sync|telecine|hdtc|hd tc|tc|scr|screener|dvdscr|dvd scr|predvd|pre dvd|workprint|r5|sample|trailer|teaser|promo|clip)\b/i;
 
 const MIN_SIZE = 30 * 1024 * 1024; // < 30 MB = sample / fake
+const SEND_GAP_MS = 3000; // pace posts to the channel (~20/min = Telegram's limit per chat)
 
 // ───────────────────────── helpers ─────────────────────────
 const esc = (s = "") => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -18,12 +35,22 @@ function fmtSize(b = 0) {
   return `${b.toFixed(i ? 2 : 0)} ${u[i]}`;
 }
 
-const tg = (env, method, body) =>
-  fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// retry=true: short flood waits (<=10s) are waited out once automatically
+async function tg(env, method, body, retry = true) {
+  const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
-  }).then((r) => r.json());
+  }).then((x) => x.json());
+  const wait = r.parameters && r.parameters.retry_after;
+  if (retry && r.error_code === 429 && wait <= 10) {
+    await sleep(wait * 1000 + 500);
+    return tg(env, method, body, false);
+  }
+  return r;
+}
 
 const send = (env, chat_id, text, extra = {}) =>
   tg(env, "sendMessage", { chat_id, text, parse_mode: "HTML", disable_web_page_preview: true, ...extra });
@@ -115,25 +142,24 @@ async function submit(env, msg) {
     source +
     `\n\n👤 <b>Submitted by:</b> ${who}`;
 
-  const res = await tg(env, "copyMessage", {
-    chat_id: env.CHANNEL_ID,
-    from_chat_id: msg.chat.id,
-    message_id: msg.message_id,
-    caption,
-    parse_mode: "HTML",
-    reply_markup: {
-      inline_keyboard: [[
-        { text: "🚫 Ban user", callback_data: `ban:${ownerId}` },
-        { text: "🗑 Delete", callback_data: "del" },
-      ]],
+  // Hand off to the queue: it paces sends and retries on rate limits, so nothing is lost.
+  await env.QUEUE.send({
+    req: {
+      chat_id: env.CHANNEL_ID,
+      from_chat_id: msg.chat.id,
+      message_id: msg.message_id,
+      caption,
+      parse_mode: "HTML",
+      reply_markup: {
+        inline_keyboard: [[
+          { text: "🚫 Ban user", callback_data: `ban:${ownerId}` },
+          { text: "🗑 Delete", callback_data: "del" },
+        ]],
+      },
     },
+    notify: fromChannel ? null : msg.chat.id, // only PM submitters hear about failures
+    admin: !fromChannel && isAdmin(env, msg.from.id),
   });
-  if (res.ok) return; // success: stay silent
-
-  console.log("copyMessage failed", JSON.stringify(res));
-  if (fromChannel) return;
-  return send(env, msg.chat.id,
-    `⚠️ ${isAdmin(env, msg.from.id) ? `Post failed: ${esc(res.description)}` : "Couldn't post your file right now. Try again later."}`);
 }
 
 // ───────────────────────── user channel link ─────────────────────────
@@ -276,6 +302,38 @@ async function handleCallback(env, cq) {
   }
 }
 
+// ───────────────────────── queue consumer ─────────────────────────
+async function processQueue(batch, env) {
+  let wait = 0; // set when Telegram rate-limits us; the rest of the batch is retried later
+  for (const m of batch.messages) {
+    if (wait) { m.retry({ delaySeconds: wait }); continue; }
+
+    const { req, notify, admin } = m.body;
+    let res;
+    try {
+      res = await tg(env, "copyMessage", req, false);
+    } catch {
+      res = { ok: false, error_code: 500 };
+    }
+
+    if (res.ok) { m.ack(); await sleep(SEND_GAP_MS); continue; }
+
+    if (res.error_code === 429) {
+      wait = ((res.parameters && res.parameters.retry_after) || 5) + 1;
+      m.retry({ delaySeconds: wait });
+      continue;
+    }
+    if (res.error_code >= 500) { m.retry({ delaySeconds: 10 }); continue; }
+
+    // permanent error (e.g. bot not admin in the channel): drop it, tell the PM submitter
+    console.log("copyMessage failed", JSON.stringify(res));
+    m.ack();
+    if (notify)
+      await send(env, notify,
+        `⚠️ ${admin ? `Post failed: ${esc(res.description)}` : "Couldn't post your file. Try again later."}`);
+  }
+}
+
 // ───────────────────────── router ─────────────────────────
 async function handleUpdate(env, update) {
   try {
@@ -297,6 +355,10 @@ async function handleUpdate(env, update) {
 }
 
 export default {
+  async queue(batch, env) {
+    await processQueue(batch, env);
+  },
+
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
 
