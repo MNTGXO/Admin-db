@@ -2,7 +2,7 @@ name: Deploy Submission Bot
 
 on:
   push:
-    branches: [main]
+    branches: [mnbots]
   workflow_dispatch:
 
 jobs:
