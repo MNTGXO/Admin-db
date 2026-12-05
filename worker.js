@@ -18,7 +18,6 @@ const JUNK_RE =
   /\b(cam|camrip|cam rip|hdcam|hqcam|hd cam|hq cam|ts|hdts|hd ts|telesync|tele sync|telecine|hdtc|hd tc|tc|scr|screener|dvdscr|dvd scr|predvd|pre dvd|workprint|r5|sample|trailer|teaser|promo|clip)\b/i;
 
 const MIN_SIZE = 30 * 1024 * 1024; // < 30 MB = sample / fake
-const DAILY_LIMIT = 30; // submissions per user per day
 const MAX_STRIKES = 10; // rejected files before auto-ban
 
 // ───────────────────────── helpers ─────────────────────────
@@ -145,9 +144,6 @@ async function handleSubmission(env, msg) {
   const err = validate(msg, f);
   if (err) return reject(err);
 
-  if (user.today >= DAILY_LIMIT)
-    return send(env, msg.chat.id, `⏳ Daily limit reached (${DAILY_LIMIT}). Try again tomorrow.`);
-
   const dup = await env.DB.get(`file:${f.file_unique_id}`);
   if (dup) return send(env, msg.chat.id, "♻️ This file was already submitted. Duplicate skipped.");
 
@@ -189,7 +185,7 @@ async function handleSubmission(env, msg) {
   await env.DB.put(`file:${f.file_unique_id}`, String(from.id));
   await bump(env, "accepted");
 
-  return send(env, msg.chat.id, `✅ <b>Submitted!</b> Thanks.\n📊 Today: ${user.today}/${DAILY_LIMIT}`);
+  return send(env, msg.chat.id, `✅ <b>Submitted!</b> Thanks.\n📊 Today: ${user.today}`);
 }
 
 // ───────────────────────── ban logic ─────────────────────────
@@ -216,7 +212,7 @@ async function handleCommand(env, msg) {
       "<b>Rules</b>\n" +
       `• Video files only (${[...VIDEO_EXT].join(", ")})\n` +
       "• No CAM / TS / SCR / sample / trailer files\n" +
-      `• Min size ${fmtSize(MIN_SIZE)}, max ${DAILY_LIMIT} files/day\n` +
+      `• Min size ${fmtSize(MIN_SIZE)}\n` +
       "• Fake or spam files = ban\n" +
       "• Tip: keep the original release filename"
     );
@@ -224,7 +220,7 @@ async function handleCommand(env, msg) {
 
   if (cmd === "/mystats") {
     const u = await getUser(env, msg.from);
-    return send(env, chat, `📊 Accepted: ${u.accepted}\n❌ Rejected: ${u.rejected}\n📅 Today: ${u.today}/${DAILY_LIMIT}`);
+    return send(env, chat, `📊 Accepted: ${u.accepted}\n❌ Rejected: ${u.rejected}\n📅 Today: ${u.today}`);
   }
 
   if (!admin) return;
