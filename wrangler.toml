@@ -6,7 +6,8 @@ compatibility_date = "2024-11-01"
 ADMIN_IDS = "1892771262"
 CHANNEL_ID = "-1002097504396"
 
-# Create with: npx wrangler kv namespace create DB
+# The GitHub workflow creates this namespace and fills in the ID automatically.
+# (Deploying manually? create one with: npx wrangler kv namespace create DB)
 [[kv_namespaces]]
 binding = "DB"
 id = "PASTE_KV_NAMESPACE_ID_HERE"
