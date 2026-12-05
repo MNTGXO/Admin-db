@@ -56,4 +56,4 @@ jobs:
           curl -fsS "https://api.telegram.org/bot${BOT_TOKEN}/setWebhook" \
             -d "url=${WORKER_URL}/webhook" \
             -d "secret_token=${WEBHOOK_SECRET}" \
-            -d 'allowed_updates=["message","callback_query"]'
+            -d 'allowed_updates=["message","callback_query","channel_post"]'
