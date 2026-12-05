@@ -15,3 +15,15 @@ id = "PASTE_KV_NAMESPACE_ID_HERE"
 # Secrets (run once):
 #   npx wrangler secret put BOT_TOKEN
 #   npx wrangler secret put WEBHOOK_SECRET
+
+# Queue: paces channel posts and retries on Telegram rate limits (nothing gets lost)
+[[queues.producers]]
+binding = "QUEUE"
+queue = "submission-queue"
+
+[[queues.consumers]]
+queue = "submission-queue"
+max_batch_size = 10
+max_batch_timeout = 1
+max_concurrency = 1
+max_retries = 50
