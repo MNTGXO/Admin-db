@@ -11,6 +11,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Create KV namespace if missing and fill its ID
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          TITLE="submission-bot-DB"
+          API="https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/storage/kv/namespaces"
+          AUTH="Authorization: Bearer ${CF_TOKEN}"
+
+          ID=$(curl -fsS -H "$AUTH" "${API}?per_page=100" \
+            | jq -r --arg t "$TITLE" '.result[] | select(.title==$t) | .id' | head -n1)
+
+          if [ -z "$ID" ]; then
+            echo "Creating KV namespace $TITLE"
+            ID=$(curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" \
+              -d "{\"title\":\"${TITLE}\"}" "$API" | jq -r '.result.id')
+          fi
+
+          echo "KV namespace ID: $ID"
+          sed -i "s/PASTE_KV_NAMESPACE_ID_HERE/${ID}/" wrangler.toml
+
       - name: Deploy to Cloudflare Workers
         id: deploy
         uses: cloudflare/wrangler-action@v3
